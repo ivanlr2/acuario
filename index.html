@@ -129,6 +129,13 @@ const ENG = (() => {
     return A.filter(a => a.tipo === 'Pauta' && a.tank === tank && a.prod === prod && a.s === mx).reduce((t, a) => t + a.ml, 0);
   }
 
+  // Nivel día a día sin abonar: consumo constante y un cambio de agua cada «interval» días
+  function simSin(x0, w, f, nw, interval, since, n) {
+    const T = Math.max(2, Math.round(interval || 7)), first = Math.max(1, T - since), s = [x0];
+    for (let d = 1; d <= n; d++) { const g = d >= first && (d - first) % T === 0 ? f : 0; s.push(Math.max(0, s[d - 1] * (1 - g) + nw * g - w)); }
+    return s;
+  }
+
   function nutrient(key, prod, dec, cfg, reg, A, tank, today) {
     const V = cfg.V, L = cfg.L, nw = 0, conc = (prod === 'KNO3' ? cfg.cNO3 : cfg.cPO4) || CONC[prod];
     const res = key === 'no3' ? cfg.resNO3 : cfg.resPO4;
@@ -161,11 +168,31 @@ const ENG = (() => {
       for (let i = 0; i < k; i++) { const e = E(i + 1); s += v[i + 1] * (1 - e / V) - v[i]; se += e; sm += mls[i]; }
       return { val: r((s + nw * se / V + sm * conc / V) / (c[0] - c[k]), dec) };
     };
+    const mlTramo = i => {
+      const Q = pts.slice(-9).reverse(); if (!Q[i + 1]) return null;
+      const a = dn(Q[i + 1].d), b = dn(Q[i].d); return a < desde ? null : mlBetween(A, tank, prod, a, b);
+    };
+    const robusto = (Q, mlQ, volQ) => {
+      let k = 0; while (k < 8 && Q[k + 1] && mlQ(k) !== null) k++;
+      if (k < 4 || dn(Q[0].d) <= dn(Q[k].d)) return { err: 'Sin datos' };
+      let prev = Q[k][key], raw = prev, sum = 0, sumSin = 0;
+      for (let i = k - 1; i >= 0; i--) {
+        const e = volQ(Q[i + 1]), max = prev * (1 - e / V) + nw * e / V + mlQ(i) * conc / V, maxSin = raw * (1 - e / V) + nw * e / V + mlQ(i) * conc / V;
+        const x = Q[i][key] > max + res ? max : Q[i][key];
+        sum += max - x; prev = x;
+        sumSin += maxSin - Q[i][key]; raw = Q[i][key];
+      }
+      const days = dn(Q[0].d) - dn(Q[k].d);
+      return { val: sum / days, sin: sumSin / days, interval: days / k, pares: k };
+    };
     out.w4 = win(4); out.w2 = win(2);
-    const w4 = out.w4.val, ok = typeof w4 === 'number';
+    // v4.5: en el 160L la dosis usa los 8 últimos pares y recorta las lecturas por encima de lo abonado (hoja Contraste)
+    out.rob = tank === '160L' ? robusto(pts.slice(-9).reverse(), i => mlTramo(i), p => { const x = p && regByDate(p.d); return x && typeof x.vol === 'number' ? x.vol : L; }) : null;
+    const w4 = out.rob ? out.rob.val : out.w4.val, ok = typeof w4 === 'number';
     const interval = n >= 5 ? (c[0] - c[4]) / 4 : null;
     out.interval = interval;
-    out.sug = ok ? Math.max(0, w4 + (L / V) * target / interval) * V / conc : null;
+    out.sug = ok ? Math.max(0, w4 + (L / V) * target / (out.rob ? out.rob.interval : interval)) * V / conc : null;
+    out.sugSin = ok && out.rob ? Math.max(0, out.rob.sin + (L / V) * target / out.rob.interval) * V / conc : null;
     out.aviso = out.sug === null ? null : Math.abs(out.pv - out.sug) > out.sug * 0.15 ? 'warn' : 'ok';
     out.tiende = ok ? r(Math.max(0, (out.pv * conc / V - w4) * interval / (L / V)), key === 'no3' ? 1 : 2) : null;
     // Último par: balance y plausibilidad
@@ -190,11 +217,15 @@ const ENG = (() => {
     }
     // Reanudación (sección 8)
     if (!ok) out.rean = { t: 'na', s: 'Balance no disponible' };
-    else if (w4 <= 0) out.rean = { t: 'stop', s: 'No abonar: el nivel sigue subiendo' };
     else if (out.est === null) out.rean = { t: 'na', s: '—' };
     else if (out.est <= target) out.rean = { t: 'ok', s: 'Puedes reanudar el abonado' };
-    else { const d = roundup(out.est - target, 1) / w4; out.rean = { t: 'wait', s: d <= 3 ? `Esperar ~${Math.round(d)} días más` : `Estimación: ${Math.round(d)} días hasta objetivo`, d }; }
-    out.sin = ok && w4 > 0 && out.est !== null ? Math.max(0, out.est - cfg.diasSim * w4) : null;
+    else {
+      // v4.4: simulación día a día sin abonar, contando los cambios de agua
+      const s = simSin(out.est, w4, L / V, nw, interval, out.daysSince, 120);
+      const d = s.findIndex(x => x <= target);
+      out.rean = d > 0 ? { t: 'wait', s: `Esperar ~${d} días, con tus cambios de agua`, d } : { t: 'stop', s: `No abonar: sin abono tiende a ~${r(s[120], 2)} ppm` };
+    }
+    out.sin = ok && out.est !== null ? simSin(out.est, w4, L / V, nw, interval, out.daysSince, cfg.diasSim)[cfg.diasSim] : null;
     return out;
   }
 
@@ -227,7 +258,7 @@ function doseRow(name, x, sub) {
   const sug = x.sug;
   return `<div class="drow"><div><b>${name}</b><div class="small">${sub}</div></div>
   <div class="ml">${fmt(x.pv, 3)}<span> ml/día</span></div>
-  <div class="note">${sug === null ? 'Sugerida: sin datos suficientes' : `Sugerida por el balance: <b>${fmt(sug, 2)} ml/día</b> · <span class="pill t-${x.aviso}">${BADGE[x.aviso]}</span>`}</div></div>`;
+  <div class="note">${sug === null ? 'Sugerida: sin datos suficientes' : `Sugerida por el balance: <b>${fmt(sug, 2)} ml/día</b> · <span class="pill t-${x.aviso}">${BADGE[x.aviso]}</span>${x.sugSin !== null ? `<br>Sin recortar las subidas por encima de lo abonado: <b>${fmt(x.sugSin, 2)} ml/día</b>` : ''}`}</div></div>`;
 }
 function level(name, k, x, col, dec) {
   const last = x.P[0], est = x.est, tg = x.target;
@@ -240,7 +271,7 @@ function level(name, k, x, col, dec) {
   <div class="small">Objetivo ${fmt(tg, 2)} ppm · última medición ${fmt(last[k], 2)} ppm (${fdate(last.d)}, hace ${x.daysSince} d)</div>
   <div class="small"><span class="pill t-${x.rean.t}">${esc(x.rean.s)}</span></div>
   ${x.tiende !== null ? `<div class="small">Con la pauta vigente tiende a ~${fmt(x.tiende, dec === 2 ? 1 : 2)} ppm antes de cada cambio.</div>` : ''}
-  ${x.plaus !== undefined && x.plaus !== true ? `<p class="msg">⚠ ${name} medido por encima de lo posible (${fmt(x.plaus, 2)} ppm): repite el test o hay un aporte no registrado.</p>` : ''}</div>`;
+  ${x.plaus !== undefined && x.plaus !== true ? `<p class="msg">⚠ ${name} medido por encima de lo abonado (${fmt(x.plaus, 2)} ppm): repite el test o busca un aporte real (comida, detritos).</p>` : ''}</div>`;
 }
 const PARAMS = [['no3', 'NO₃', 'ppm', 2], ['po4', 'PO₄', 'ppm', 2], ['gh', 'GH', 'dGH', 1], ['kh', 'KH', 'dKH', 1], ['tds', 'TDS', 'ppm', 0], ['t', 'Temp.', '°C', 1], ['ph', 'pH', '', 2], ['mg', 'Mg', 'ppm', 1], ['k', 'K', 'ppm', 1]];
 function tiles(reg) {
@@ -253,7 +284,7 @@ function tiles(reg) {
     <div class="d">${fdate(a.d)}${b && Math.abs(dlt) > 1e-9 ? ` · <span class="${dlt > 0 ? 'up' : 'dn'}">${dlt > 0 ? '▲' : '▼'}${fmt(Math.abs(dlt), n)}</span>` : ''}</div></div>`;
   }).join('');
 }
-const cons = (x, dec, lab) => { const v = o => o.val !== undefined ? fmt(o.val, dec) + ' ppm/día' : o.err; return `<div><span>${lab} · ventana 4 pares <span class="small">(usada para la dosis)</span></span><b>${v(x.w4)}</b></div><div><span>${lab} · ventana corta 2 pares</span><b>${v(x.w2)}</b></div>`; };
+const cons = (x, dec, lab) => { const v = o => o.val !== undefined ? fmt(o.val, dec) + ' ppm/día' : o.err; return `<div><span>${lab} · ${x.rob ? '8 pares con recorte' : 'ventana 4 pares'} <span class="small">(usada para la dosis)</span></span><b>${v(x.rob || x.w4)}</b></div><div><span>${lab} · ventana corta 2 pares</span><b>${v(x.w2)}</b></div>`; };
 const tone = s => { s = String(s); return /^(✔|🟢)/.test(s) ? 'ok' : /^(⚠|🟡)/.test(s) ? 'warn' : /^🔴/.test(s) ? 'stop' : 'na'; };
 const clean = s => String(s).replace(/^(✔|⚠|ℹ|🟢|🟡|🔴)\s*/u, '');
 const mlTxt = x => typeof x === 'number' ? `${fmt(x, 2)}<span> ml</span>` : `<span>${esc(clean(x ?? '—'))}</span>`;
